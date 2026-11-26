@@ -74,9 +74,6 @@ func TestReact(t *testing.T) {
 		}).AnyTimes()
 	cm.EXPECT().BindTools(gomock.Any()).Return(nil).AnyTimes()
 
-	err = cm.BindTools([]*schema.ToolInfo{info})
-	assert.NoError(t, err)
-
 	a, err := NewAgent(ctx, &AgentConfig{
 		Model: cm,
 		ToolsConfig: compose.ToolsNodeConfig{
@@ -93,7 +90,7 @@ func TestReact(t *testing.T) {
 	out, err := a.Generate(ctx, []*schema.Message{
 		{
 			Role:    schema.User,
-			Content: "使用 greet tool 持续打招呼，直到得到一个 bye 的回复，打招呼名字按照以下顺序: max、bob、alice、john、marry、joe、ken、lily, 请直接开始!请直接开始!请直接开始!",
+			Content: "Use greet tool to continuously say hello until you get a bye response, greet names in the following order: max, bob, alice, john, marry, joe, ken, lily, please start directly! please start directly! please start directly!",
 		},
 	}, agent.WithComposeOptions(compose.WithCallbacks(callbackForTest)))
 	assert.Nil(t, err)
@@ -121,7 +118,7 @@ func TestReact(t *testing.T) {
 	out, err = a.Generate(ctx, []*schema.Message{
 		{
 			Role:    schema.User,
-			Content: "使用 greet tool 持续打招呼，直到得到一个 bye 的回复，打招呼名字按照以下顺序: max、bob、alice、john、marry、joe、ken、lily, 请直接开始!请直接开始!请直接开始!",
+			Content: "Use greet tool to continuously say hello until you get a bye response, greet names in the following order: max, bob, alice, john, marry, joe, ken, lily, please start directly! please start directly! please start directly!",
 		},
 	}, agent.WithComposeOptions(compose.WithCallbacks(callbackForTest)))
 	assert.Nil(t, err)
@@ -129,6 +126,68 @@ func TestReact(t *testing.T) {
 	if out != nil {
 		t.Log(out.Content)
 	}
+}
+
+func TestReactWithMessageRewriterAndModifier(t *testing.T) {
+	ctx := context.Background()
+
+	ctrl := gomock.NewController(t)
+	cm := mockModel.NewMockToolCallingChatModel(ctrl)
+
+	// This test simulates a single Generate call with a long history.
+	// The MessageRewriter should shorten the history.
+	// The MessageModifier should add a system prompt.
+
+	cm.EXPECT().Generate(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
+			// Check messages passed to the model.
+			// Expected: [system prompt, user: "message 2", assistant: "response 2"]
+			assert.Len(t, input, 3)
+			assert.Equal(t, schema.System, input[0].Role)
+			assert.Equal(t, "system prompt", input[0].Content)
+			assert.Equal(t, schema.User, input[1].Role)
+			assert.Equal(t, "message 2", input[1].Content)
+			assert.Equal(t, schema.Assistant, input[2].Role)
+			assert.Equal(t, "response 2", input[2].Content)
+			return schema.AssistantMessage("final response", nil), nil
+		}).Times(1)
+	cm.EXPECT().WithTools(gomock.Any()).Return(cm, nil).AnyTimes()
+
+	ra, err := NewAgent(ctx, &AgentConfig{
+		ToolCallingModel: cm,
+		MessageRewriter: func(ctx context.Context, messages []*schema.Message) []*schema.Message {
+			// Keep only the last 2 messages if history is longer.
+			assert.Len(t, messages, 4) // user1, assistant1, user2, assistant2
+			if len(messages) > 2 {
+				return messages[len(messages)-2:]
+			}
+			return messages
+		},
+		MessageModifier: func(ctx context.Context, messages []*schema.Message) []*schema.Message {
+			// messages should be the result from rewriter
+			assert.Len(t, messages, 2) // user2, assistant2
+
+			// Add a system prompt
+			res := make([]*schema.Message, 0, len(messages)+1)
+			res = append(res, schema.SystemMessage("system prompt"))
+			res = append(res, messages...)
+			return res
+		},
+	})
+	assert.NoError(t, err)
+
+	// Simulate a conversation history
+	history := []*schema.Message{
+		schema.UserMessage("message 1"),
+		schema.AssistantMessage("response 1", nil),
+		schema.UserMessage("message 2"),
+		schema.AssistantMessage("response 2", nil),
+	}
+
+	// Run the react agent
+	finalMsg, err := ra.Generate(ctx, history)
+	assert.NoError(t, err)
+	assert.Equal(t, "final response", finalMsg.Content)
 }
 
 func TestReactStream(t *testing.T) {
@@ -222,7 +281,7 @@ func TestReactStream(t *testing.T) {
 	out, err := a.Stream(ctx, []*schema.Message{
 		{
 			Role:    schema.User,
-			Content: "使用 greet tool 持续打招呼，直到得到一个 bye 的回复，打招呼名字按照以下顺序: max、bob、alice、john、marry、joe、ken、lily, 请直接开始!请直接开始!请直接开始!",
+			Content: "Use greet tool to continuously say hello until you get a bye response, greet names in the following order: max, bob, alice, john, marry, joe, ken, lily, please start directly! please start directly! please start directly!",
 		},
 	}, agent.WithComposeOptions(compose.WithCallbacks(callbackForTest)))
 	if err != nil {
@@ -273,7 +332,7 @@ func TestReactStream(t *testing.T) {
 	out, err = a.Stream(ctx, []*schema.Message{
 		{
 			Role:    schema.User,
-			Content: "使用 greet tool 持续打招呼，直到得到一个 bye 的回复，打招呼名字按照以下顺序: max、bob、alice、john、marry、joe、ken、lily, 请直接开始!请直接开始!请直接开始!",
+			Content: "Use greet tool to continuously say hello until you get a bye response, greet names in the following order: max, bob, alice, john, marry, joe, ken, lily, please start directly! please start directly! please start directly!",
 		},
 	}, agent.WithComposeOptions(compose.WithCallbacks(callbackForTest)))
 	if err != nil {
@@ -309,7 +368,7 @@ func TestReactStream(t *testing.T) {
 	out, err = a.Stream(ctx, []*schema.Message{
 		{
 			Role:    schema.User,
-			Content: "使用 greet tool 持续打招呼，直到得到一个 bye 的回复，打招呼名字按照以下顺序: max、bob、alice、john、marry、joe、ken、lily, 请直接开始!请直接开始!请直接开始!",
+			Content: "Use greet tool to continuously say hello until you get a bye response, greet names in the following order: max, bob, alice, john, marry, joe, ken, lily, please start directly! please start directly! please start directly!",
 		},
 	}, agent.WithComposeOptions(compose.WithCallbacks(callbackForTest)))
 	assert.NoError(t, err)
@@ -551,51 +610,128 @@ func TestAgentInGraph(t *testing.T) {
 
 }
 
-func TestReActAgentWithNoTools(t *testing.T) {
-	// create the react agent with no tools, assert no error
-	// then invoke the agent with two options: WithToolList, WithChatModelOptions(model.WithTools),
-	// to dynamically add tools to the agent, assert the tool is successfully called.
-	fakeTool := &fakeToolGreetForTest{}
+func TestWithTools(t *testing.T) {
+	ctx := context.Background()
+
+	fakeTool := &fakeToolGreetForTest{
+		tarCount: 2,
+	}
+	fakeStreamTool := &fakeStreamToolGreetForTest{
+		tarCount: 2,
+	}
+
 	ctrl := gomock.NewController(t)
 	cm := mockModel.NewMockToolCallingChatModel(ctrl)
 
 	times := 0
 	cm.EXPECT().Generate(gomock.Any(), gomock.Any(), gomock.Any()).
 		DoAndReturn(func(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
-
-			times += 1
-			if times <= 2 {
+			times++
+			if times <= 1 {
 				info, _ := fakeTool.Info(ctx)
-
-				return schema.AssistantMessage("hello max",
+				return schema.AssistantMessage("calling tool",
 						[]schema.ToolCall{
 							{
 								ID: randStr(),
 								Function: schema.FunctionCall{
 									Name:      info.Name,
-									Arguments: fmt.Sprintf(`{"name": "%s", "hh": "123"}`, randStr()),
+									Arguments: `{"name": "test"}`,
 								},
 							},
 						}),
 					nil
 			}
+			return schema.AssistantMessage("done", nil), nil
+		}).AnyTimes()
 
-			return schema.AssistantMessage("bye", nil), nil
+	cm.EXPECT().Stream(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, input []*schema.Message, opts ...model.Option) (
+			*schema.StreamReader[*schema.Message], error) {
+			sr, sw := schema.Pipe[*schema.Message](1)
+			defer sw.Close()
 
-		}).Times(3)
+			times++
+			if times <= 2 {
+				info, _ := fakeStreamTool.Info(ctx)
+				sw.Send(schema.AssistantMessage("calling stream tool",
+					[]schema.ToolCall{
+						{
+							ID: randStr(),
+							Function: schema.FunctionCall{
+								Name:      info.Name,
+								Arguments: `{"name": "test"}`,
+							},
+						},
+					}),
+					nil)
+				return sr, nil
+			}
 
-	ra, err := NewAgent(context.Background(), &AgentConfig{
+			sw.Send(schema.AssistantMessage("stream done", nil), nil)
+			return sr, nil
+		}).AnyTimes()
+
+	// Test WithTools function
+	toolOptions, err := WithTools(ctx, fakeTool, fakeStreamTool)
+	assert.NoError(t, err)
+	assert.Len(t, toolOptions, 2, "WithTools should return exactly 2 options")
+
+	// Create agent without tools in config
+	a, err := NewAgent(ctx, &AgentConfig{
 		ToolCallingModel: cm,
 		MaxStep:          10,
 	})
 	assert.NoError(t, err)
 
-	info, _ := fakeTool.Info(context.Background())
-	msg, err := ra.Generate(context.Background(), []*schema.Message{
-		schema.UserMessage("hello"),
-	}, WithToolList(fakeTool), WithChatModelOptions(model.WithTools([]*schema.ToolInfo{info})))
+	// Test Generate with WithTools options
+	times = 0
+	msg, err := a.Generate(ctx, []*schema.Message{
+		schema.UserMessage("test generate with tools"),
+	}, toolOptions...)
 	assert.NoError(t, err)
-	assert.Equal(t, "bye", msg.Content)
+	assert.Equal(t, "done", msg.Content)
+
+	// Test Stream with WithTools options
+	times = 0
+	stream, err := a.Stream(ctx, []*schema.Message{
+		schema.UserMessage("test stream with tools"),
+	}, toolOptions...)
+	assert.NoError(t, err)
+
+	defer stream.Close()
+	msgs := make([]*schema.Message, 0)
+	for {
+		msg, err := stream.Recv()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			assert.NoError(t, err)
+		}
+		msgs = append(msgs, msg)
+	}
+
+	assert.Len(t, msgs, 1)
+	concatMsg, err := schema.ConcatMessages(msgs)
+	assert.NoError(t, err)
+	assert.Equal(t, "stream done", concatMsg.Content)
+
+	// Test error case - tool Info() returns error
+	errorTool := &errorToolForTest{}
+	_, err = WithTools(ctx, errorTool)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "info error")
+}
+
+// Helper tool for testing error cases
+type errorToolForTest struct{}
+
+func (t *errorToolForTest) Info(_ context.Context) (*schema.ToolInfo, error) {
+	return nil, errors.New("info error")
+}
+
+func (t *errorToolForTest) InvokableRun(_ context.Context, _ string, _ ...tool.Option) (string, error) {
+	return "", nil
 }
 
 type fakeStreamToolGreetForTest struct {

@@ -19,8 +19,9 @@ package model
 import (
 	"testing"
 
-	"github.com/cloudwego/eino/schema"
 	"github.com/smartystreets/goconvey/convey"
+
+	"github.com/cloudwego/eino/schema"
 )
 
 func TestOptions(t *testing.T) {
@@ -36,6 +37,7 @@ func TestOptions(t *testing.T) {
 			defaultTopP        float32 = 0.5
 			tools                      = []*schema.ToolInfo{{Name: "asd"}, {Name: "qwe"}}
 			toolChoice                 = schema.ToolChoiceForced
+			allowedToolNames           = []string{"web_search"}
 		)
 
 		opts := GetCommonOptions(
@@ -51,17 +53,18 @@ func TestOptions(t *testing.T) {
 			WithTopP(topP),
 			WithStop([]string{"hello", "bye"}),
 			WithTools(tools),
-			WithToolChoice(toolChoice),
+			WithToolChoice(toolChoice, allowedToolNames...),
 		)
 
 		convey.So(opts, convey.ShouldResemble, &Options{
-			Model:       &modelName,
-			Temperature: &temperature,
-			MaxTokens:   &maxToken,
-			TopP:        &topP,
-			Stop:        []string{"hello", "bye"},
-			Tools:       tools,
-			ToolChoice:  &toolChoice,
+			Model:            &modelName,
+			Temperature:      &temperature,
+			MaxTokens:        &maxToken,
+			TopP:             &topP,
+			Stop:             []string{"hello", "bye"},
+			Tools:            tools,
+			ToolChoice:       &toolChoice,
+			AllowedToolNames: allowedToolNames,
 		})
 	})
 
@@ -78,6 +81,29 @@ func TestOptions(t *testing.T) {
 
 		convey.So(opts.Tools, convey.ShouldNotBeNil)
 		convey.So(len(opts.Tools), convey.ShouldEqual, 0)
+	})
+
+	convey.Convey("test agentic tool choice option", t, func() {
+		var (
+			toolChoice   = schema.ToolChoiceForced
+			allowedTools = []*schema.AllowedTool{
+				{FunctionName: "agentic_tool"},
+			}
+		)
+		opts := GetCommonOptions(
+			nil,
+			WithAgenticToolChoice(&schema.AgenticToolChoice{
+				Type: toolChoice,
+				Forced: &schema.AgenticForcedToolChoice{
+					Tools: allowedTools,
+				},
+			}),
+		)
+
+		convey.So(opts.AgenticToolChoice, convey.ShouldNotBeNil)
+		convey.So(opts.AgenticToolChoice.Type, convey.ShouldEqual, toolChoice)
+		convey.So(opts.AgenticToolChoice.Forced, convey.ShouldNotBeNil)
+		convey.So(opts.AgenticToolChoice.Forced.Tools, convey.ShouldResemble, allowedTools)
 	})
 }
 

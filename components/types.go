@@ -14,16 +14,23 @@
  * limitations under the License.
  */
 
-// components are the basic components supported by eino.
+// Package components defines common interfaces that describe component
+// types and callback capabilities used across Eino.
 package components
 
-// Typer get the type name of one component's implementation
-// if Typer exists, the full name of the component instance will be {Typer}{Component} by default
-// recommend using Camel Case Naming Style for Typer
+// Typer provides a human-readable type name for a component implementation.
+//
+// When implemented, the component's full display name in DevOps tooling
+// (visual debugger, IDE plugin, dashboards) becomes "{GetType()}{ComponentKind}"
+// — e.g. "OpenAIChatModel". Use CamelCase naming.
+//
+// Also used by [utils.InferTool] and similar constructors to set the display
+// name of tool instances.
 type Typer interface {
 	GetType() string
 }
 
+// GetType returns the type name for a component that implements Typer.
 func GetType(component any) (string, bool) {
 	if typer, ok := component.(Typer); ok {
 		return typer.GetType(), true
@@ -32,13 +39,19 @@ func GetType(component any) (string, bool) {
 	return "", false
 }
 
-// Checker tells callback aspect status of component's implementation
-// When the Checker interface is implemented and returns true, the framework will not start the default aspect.
-// Instead, the component will decide the callback execution location and the information to be injected.
+// Checker controls whether the framework's automatic callback instrumentation
+// is active for a component.
+//
+// When IsCallbacksEnabled returns true, the framework skips its default
+// OnStart/OnEnd wrapping and trusts the component to invoke callbacks itself
+// at the correct points. Implement this when your component needs precise
+// control over callback timing or content — for example, when streaming
+// requires callbacks to fire mid-stream rather than only at completion.
 type Checker interface {
 	IsCallbacksEnabled() bool
 }
 
+// IsCallbacksEnabled reports whether a component implements Checker and enables callbacks.
 func IsCallbacksEnabled(i any) bool {
 	if checker, ok := i.(Checker); ok {
 		return checker.IsCallbacksEnabled()
@@ -47,16 +60,28 @@ func IsCallbacksEnabled(i any) bool {
 	return false
 }
 
-// Component the name of different kinds of components
+// Component names representing the different categories of components.
 type Component string
 
 const (
-	ComponentOfPrompt      Component = "ChatTemplate"
-	ComponentOfChatModel   Component = "ChatModel"
-	ComponentOfEmbedding   Component = "Embedding"
-	ComponentOfIndexer     Component = "Indexer"
-	ComponentOfRetriever   Component = "Retriever"
-	ComponentOfLoader      Component = "Loader"
+	// ComponentOfPrompt identifies chat template components.
+	ComponentOfPrompt Component = "ChatTemplate"
+	// ComponentOfAgenticPrompt identifies agentic template components.
+	ComponentOfAgenticPrompt Component = "AgenticChatTemplate"
+	// ComponentOfChatModel identifies chat model components.
+	ComponentOfChatModel Component = "ChatModel"
+	// ComponentOfAgenticModel identifies agentic model components.
+	ComponentOfAgenticModel Component = "AgenticModel"
+	// ComponentOfEmbedding identifies embedding components.
+	ComponentOfEmbedding Component = "Embedding"
+	// ComponentOfIndexer identifies indexer components.
+	ComponentOfIndexer Component = "Indexer"
+	// ComponentOfRetriever identifies retriever components.
+	ComponentOfRetriever Component = "Retriever"
+	// ComponentOfLoader identifies loader components.
+	ComponentOfLoader Component = "Loader"
+	// ComponentOfTransformer identifies document transformer components.
 	ComponentOfTransformer Component = "DocumentTransformer"
-	ComponentOfTool        Component = "Tool"
+	// ComponentOfTool identifies tool components.
+	ComponentOfTool Component = "Tool"
 )

@@ -76,28 +76,6 @@ func wrapGraphNodeError(nodeKey string, err error) error {
 	return ie
 }
 
-func newStreamWrapperError(streamWrapperType defaultImplAction, err error) error {
-	return &internalError{
-		typ:       internalErrorTypeGraphRun,
-		origError: err,
-	}
-}
-
-func wrapStreamWrapperError(streamWrapperType defaultImplAction, err error) error {
-	if ok := isInterruptError(err); ok {
-		return err
-	}
-	var ie *internalError
-	ok := errors.As(err, &ie)
-	if !ok {
-		return &internalError{
-			typ:       internalErrorTypeNodeRun,
-			origError: err,
-		}
-	}
-	return ie
-}
-
 type internalErrorType string
 
 const (
@@ -113,7 +91,7 @@ type internalError struct {
 
 func (i *internalError) Error() string {
 	sb := strings.Builder{}
-	sb.WriteString(string("[" + i.typ + "]\n"))
+	sb.WriteString(string("[" + i.typ + "] "))
 	sb.WriteString(i.origError.Error())
 	if len(i.nodePath.path) > 0 {
 		sb.WriteString("\n------------------------\n")

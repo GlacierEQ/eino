@@ -161,19 +161,19 @@ type handlerPair struct {
 }
 
 type streamConvertPair struct {
-	concatStream  func(sr streamReader) (any, error)
+	concatStream  func(sr streamReader, ignoreError func(error) bool) (any, error)
 	restoreStream func(any) (streamReader, error)
 }
 
 func defaultStreamConvertPair[T any]() streamConvertPair {
 	var t T
 	return streamConvertPair{
-		concatStream: func(sr streamReader) (any, error) {
+		concatStream: func(sr streamReader, ignoreError func(error) bool) (any, error) {
 			tsr, ok := unpackStreamReader[T](sr)
 			if !ok {
 				return nil, fmt.Errorf("cannot convert sr to streamReader[%T]", t)
 			}
-			value, err := concatStreamReader(tsr)
+			value, err := concatStreamReaderWithErrorFilter(tsr, ignoreError)
 			if err != nil {
 				if errors.Is(err, emptyStreamConcatErr) {
 					return nil, nil
@@ -201,7 +201,7 @@ func defaultStreamMapFilter[T any](key string, isr streamReader) (streamReader, 
 		return nil, false
 	}
 
-	convert := func(m map[string]any) (T, error) {
+	cvt := func(m map[string]any) (T, error) {
 		var t T
 		v, ok_ := m[key]
 		if !ok_ {
@@ -217,7 +217,7 @@ func defaultStreamMapFilter[T any](key string, isr streamReader) (streamReader, 
 		return vv, nil
 	}
 
-	ret := schema.StreamReaderWithConvert[map[string]any, T](sr, convert)
+	ret := schema.StreamReaderWithConvert[map[string]any, T](sr, cvt)
 
 	return packStreamReader(ret), true
 }

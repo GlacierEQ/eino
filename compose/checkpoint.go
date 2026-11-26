@@ -18,17 +18,21 @@ package compose
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 
+	"github.com/cloudwego/eino/internal/core"
 	"github.com/cloudwego/eino/internal/serialization"
+	"github.com/cloudwego/eino/schema"
 )
 
 func init() {
+	schema.RegisterName[*checkpoint]("_eino_checkpoint")
+	schema.RegisterName[*dagChannel]("_eino_dag_channel")
+	schema.RegisterName[*pregelChannel]("_eino_pregel_channel")
+	schema.RegisterName[dependencyState]("_eino_dependency_state")
 	_ = serialization.GenericRegister[channel]("_eino_channel")
-	_ = serialization.GenericRegister[checkpoint]("_eino_checkpoint")
-	_ = serialization.GenericRegister[dagChannel]("_eino_dag_channel")
-	_ = serialization.GenericRegister[pregelChannel]("_eino_pregel_channel")
-	_ = serialization.GenericRegister[dependencyState]("_eino_dependency_state")
 }
 
 // RegisterSerializableType registers a custom type for eino serialization.
@@ -41,48 +45,33 @@ func init() {
 // - T: The generic type parameter representing the type to register
 // Returns:
 // - error: An error if registration fails (e.g., if the type is already registered)
-func RegisterSerializableType[T any](name string) error {
+// Deprecated: RegisterSerializableType is deprecated. Use schema.RegisterName[T](name) instead.
+func RegisterSerializableType[T any](name string) (err error) {
 	return serialization.GenericRegister[T](name)
 }
 
-type CheckPointStore interface {
-	Get(ctx context.Context, checkPointID string) ([]byte, bool, error)
-	Set(ctx context.Context, checkPointID string, checkPoint []byte) error
-}
+type CheckPointStore = core.CheckPointStore
 
 type Serializer interface {
 	Marshal(v any) ([]byte, error)
 	Unmarshal(data []byte, v any) error
 }
 
+// WithCheckPointStore sets the checkpoint store implementation for a graph.
 func WithCheckPointStore(store CheckPointStore) GraphCompileOption {
 	return func(o *graphCompileOptions) {
 		o.checkPointStore = store
 	}
 }
 
+// WithSerializer sets the serializer used to persist checkpoint state.
 func WithSerializer(serializer Serializer) GraphCompileOption {
 	return func(o *graphCompileOptions) {
 		o.serializer = serializer
 	}
 }
 
-func RegisterInternalType(f func(key string, value any) error) error {
-	err := f("_eino_checkpoint", &checkpoint{})
-	if err != nil {
-		return err
-	}
-	err = f("_eino_dag_channel", &dagChannel{})
-	if err != nil {
-		return err
-	}
-	err = f("_eino_pregel_channel", &pregelChannel{})
-	if err != nil {
-		return err
-	}
-	return f("_eino_dependency_state", dependencyState(0))
-}
-
+// WithCheckPointID sets the checkpoint ID to load from and write to by default.
 func WithCheckPointID(checkPointID string) Option {
 	return Option{
 		checkPointID: &checkPointID,
@@ -106,8 +95,10 @@ func WithForceNewRun() Option {
 	}
 }
 
+// StateModifier modifies state during checkpoint operations for a given node path.
 type StateModifier func(ctx context.Context, path NodePath, state any) error
 
+// WithStateModifier installs a state modifier invoked during checkpoint read/write.
 func WithStateModifier(sm StateModifier) Option {
 	return Option{
 		stateModifier: sm,
@@ -121,32 +112,36 @@ type checkpoint struct {
 	SkipPreHandler map[string]bool
 	RerunNodes     []string
 
-	ToolsNodeExecutedTools map[string] /*tool node key*/ map[string] /*tool call id*/ string
-
 	SubGraphs map[string]*checkpoint
+
+	InterruptID2Addr  map[string]Address
+	InterruptID2State map[string]core.InterruptState
 }
 
-type nodePathKey struct{}
 type stateModifierKey struct{}
 type checkPointKey struct{} // *checkpoint
 
-func getNodeKey(ctx context.Context) (*NodePath, bool) {
-	if key, ok := ctx.Value(nodePathKey{}).(*NodePath); ok {
-		return key, true
-	}
-	return nil, false
+func withSubGraphCheckpointPublisher(opts []any) (
+	[]any,
+	<-chan *subGraphInterruptError,
+) {
+	ready := make(chan *subGraphInterruptError, 1)
+	childOpts := append([]any(nil), opts...)
+	childOpts = append(childOpts, Option{
+		subGraphCheckpointPublisher: func(checkpoint *subGraphInterruptError) {
+			ready <- checkpoint
+		},
+	})
+	return childOpts, ready
 }
 
-func setNodeKey(ctx context.Context, key string) context.Context {
-	path, existed := getNodeKey(ctx)
-	if !existed || len(path.path) == 0 {
-		return context.WithValue(ctx, nodePathKey{}, NewNodePath(key))
+func getSubGraphCheckpointPublisher(opts ...Option) func(*subGraphInterruptError) {
+	for _, opt := range opts {
+		if opt.subGraphCheckpointPublisher != nil {
+			return opt.subGraphCheckpointPublisher
+		}
 	}
-	return context.WithValue(ctx, nodePathKey{}, NewNodePath(append(path.path, key)...))
-}
-
-func clearNodeKey(ctx context.Context) context.Context {
-	return context.WithValue(ctx, nodePathKey{}, nil)
+	return nil
 }
 
 func getStateModifier(ctx context.Context) StateModifier {
@@ -173,6 +168,7 @@ func getCheckPointFromStore(ctx context.Context, id string, cpr *checkPointer) (
 }
 
 func setCheckPointToCtx(ctx context.Context, cp *checkpoint) context.Context {
+	ctx = core.PopulateInterruptState(ctx, cp.InterruptID2Addr, cp.InterruptID2State)
 	return context.WithValue(ctx, checkPointKey{}, cp)
 }
 
@@ -188,6 +184,7 @@ func forwardCheckPoint(ctx context.Context, nodeKey string) context.Context {
 	if cp == nil {
 		return ctx
 	}
+
 	if subCP, ok := cp.SubGraphs[nodeKey]; ok {
 		delete(cp.SubGraphs, nodeKey) // only forward once
 		return context.WithValue(ctx, checkPointKey{}, subCP)
@@ -232,6 +229,8 @@ func (c *checkPointer) get(ctx context.Context, id string) (*checkpoint, bool, e
 }
 
 func (c *checkPointer) set(ctx context.Context, id string, cp *checkpoint) error {
+	normalizeCheckpointTypedNilInputs(cp)
+
 	data, err := c.serializer.Marshal(cp)
 	if err != nil {
 		return err
@@ -240,23 +239,192 @@ func (c *checkPointer) set(ctx context.Context, id string, cp *checkpoint) error
 	return c.store.Set(ctx, id, data)
 }
 
+func normalizeCheckpointTypedNilInputs(cp *checkpoint) {
+	if cp == nil {
+		return
+	}
+	for key, input := range cp.Inputs {
+		if isTypedNil(input) {
+			cp.Inputs[key] = nil
+		}
+	}
+	for _, sub := range cp.SubGraphs {
+		normalizeCheckpointTypedNilInputs(sub)
+	}
+}
+
+func isTypedNil(v any) bool {
+	if v == nil {
+		return false
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+// MigrateCheckpointState is an advanced compatibility utility for checkpoint upgrades.
+//
+// It decodes checkpoint bytes using the given serializer, applies migrate to checkpoint.State and
+// all nested SubGraphs' states, then re-encodes the checkpoint.
+//
+// Typical use cases:
+//   - Resume-time migration when you changed your graph state type/schema and need to load old
+//     checkpoints without discarding them.
+//   - Framework-level backward compatibility (e.g. ADK upgrading checkpoints across versions).
+//
+// Migrate callback contract:
+//   - Returns (newState, changed, error).
+//   - If changed is false, the state is left as-is.
+//   - If error is non-nil, migration stops and the error is returned to the caller.
+//
+// The original bytes are returned only if no state was changed anywhere in the checkpoint tree.
+func MigrateCheckpointState(data []byte, serializer Serializer, migrate func(state any) (any, bool, error)) ([]byte, error) {
+	cp := &checkpoint{}
+	if err := serializer.Unmarshal(data, cp); err != nil {
+		return nil, err
+	}
+	changed, err := migrateCheckpoint(cp, migrate)
+	if err != nil {
+		return nil, err
+	}
+	if !changed {
+		return data, nil
+	}
+	return serializer.Marshal(cp)
+}
+
+// migrateCheckpoint recursively applies migrate to cp.State and all SubGraphs.
+func migrateCheckpoint(cp *checkpoint, migrate func(state any) (any, bool, error)) (bool, error) {
+	anyChanged := false
+	if cp.State != nil {
+		newState, changed, err := migrate(cp.State)
+		if err != nil {
+			return false, err
+		}
+		if changed {
+			cp.State = newState
+			anyChanged = true
+		}
+	}
+	for _, sub := range cp.SubGraphs {
+		changed, err := migrateCheckpoint(sub, migrate)
+		if err != nil {
+			return false, err
+		}
+		if changed {
+			anyChanged = true
+		}
+	}
+	return anyChanged, nil
+}
+
 // convertCheckPoint if value in checkpoint is streamReader, convert it to non-stream
-func (c *checkPointer) convertCheckPoint(cp *checkpoint, isStream bool) (err error) {
+func (c *checkPointer) convertCheckPoint(
+	cp *checkpoint,
+	isStream bool,
+	interrupt *core.InterruptSignal,
+) (err error) {
+	toolRerunInputs := make(map[string]*schema.Message)
+	handleStreamError := func(key string, err error) streamErrorAction {
+		toolStreamErr := &toolStreamCheckpointError{}
+		if errors.As(err, &toolStreamErr) {
+			applyToolStreamCheckpoint(cp, key, interrupt, toolStreamErr)
+			if toolStreamErr.nodeKey != "" && toolStreamErr.input != nil {
+				toolRerunInputs[toolStreamErr.nodeKey] = toolStreamErr.input
+			}
+			return streamErrorAction{ignore: true, dropValue: true}
+		}
+		// The checkpoint maps already carry this control signal. A copied data
+		// stream may surface it again while being materialized.
+		return streamErrorAction{ignore: checkpointContainsInterrupt(cp, err)}
+	}
 	for _, ch := range cp.Channels {
 		err = ch.convertValues(func(m map[string]any) error {
-			return c.sc.convertOutputs(isStream, m)
+			return c.sc.convertOutputs(isStream, m, handleStreamError)
 		})
 		if err != nil {
 			return err
 		}
 	}
 
-	err = c.sc.convertInputs(isStream, cp.Inputs)
+	err = c.sc.convertInputs(isStream, cp.Inputs, handleStreamError)
 	if err != nil {
 		return err
 	}
+	for nodeKey, input := range toolRerunInputs {
+		cp.Inputs[nodeKey] = input
+	}
 
 	return nil
+}
+
+func checkpointContainsInterrupt(cp *checkpoint, err error) bool {
+	if cp == nil || err == nil {
+		return false
+	}
+
+	signal := &core.InterruptSignal{}
+	if errors.As(err, &signal) {
+		_, ok := cp.InterruptID2Addr[signal.ID]
+		return ok
+	}
+
+	if nested := isSubGraphInterrupt(err); nested != nil && nested.signal != nil {
+		_, ok := cp.InterruptID2Addr[nested.signal.ID]
+		return ok
+	}
+
+	return false
+}
+
+func applyToolStreamCheckpoint(
+	cp *checkpoint,
+	inputKey string,
+	interrupt *core.InterruptSignal,
+	streamErr *toolStreamCheckpointError,
+) {
+	rerunNodes := cp.RerunNodes[:0]
+	for _, nodeKey := range cp.RerunNodes {
+		if nodeKey != inputKey {
+			rerunNodes = append(rerunNodes, nodeKey)
+		}
+	}
+	cp.RerunNodes = rerunNodes
+	if streamErr.nodeKey != "" {
+		cp.RerunNodes = appendIfNotExist(cp.RerunNodes, streamErr.nodeKey)
+	}
+	if interrupt != nil {
+		appendInterruptSignalIfMissing(interrupt, streamErr.signal)
+		cp.InterruptID2Addr, cp.InterruptID2State = core.SignalToPersistenceMaps(interrupt)
+	}
+}
+
+func appendInterruptSignalIfMissing(root, signal *core.InterruptSignal) {
+	if root == nil || signal == nil {
+		return
+	}
+	var contains func(*core.InterruptSignal) bool
+	contains = func(current *core.InterruptSignal) bool {
+		if current == nil {
+			return false
+		}
+		if current == signal || signal.ID != "" && current.ID == signal.ID {
+			return true
+		}
+		for _, child := range current.Subs {
+			if contains(child) {
+				return true
+			}
+		}
+		return false
+	}
+	if !contains(root) {
+		root.Subs = append(root.Subs, signal)
+	}
 }
 
 // convertCheckPoint convert values in checkpoint to streamReader if needed
@@ -289,23 +457,43 @@ type streamConverter struct {
 	inputPairs, outputPairs map[string]streamConvertPair
 }
 
-func (s *streamConverter) convertInputs(isStream bool, values map[string]any) error {
-	return convert(values, s.inputPairs, isStream)
+type streamErrorAction struct {
+	ignore    bool
+	dropValue bool
+}
+
+type streamErrorHandler func(key string, err error) streamErrorAction
+
+func (s *streamConverter) convertInputs(
+	isStream bool,
+	values map[string]any,
+	handleError streamErrorHandler,
+) error {
+	return convert(values, s.inputPairs, isStream, handleError)
 }
 
 func (s *streamConverter) restoreInputs(isStream bool, values map[string]any) error {
 	return restore(values, s.inputPairs, isStream)
 }
 
-func (s *streamConverter) convertOutputs(isStream bool, values map[string]any) error {
-	return convert(values, s.outputPairs, isStream)
+func (s *streamConverter) convertOutputs(
+	isStream bool,
+	values map[string]any,
+	handleError streamErrorHandler,
+) error {
+	return convert(values, s.outputPairs, isStream, handleError)
 }
 
 func (s *streamConverter) restoreOutputs(isStream bool, values map[string]any) error {
 	return restore(values, s.outputPairs, isStream)
 }
 
-func convert(values map[string]any, convPairs map[string]streamConvertPair, isStream bool) error {
+func convert(
+	values map[string]any,
+	convPairs map[string]streamConvertPair,
+	isStream bool,
+	handleError streamErrorHandler,
+) error {
 	if !isStream {
 		return nil
 	}
@@ -314,15 +502,29 @@ func convert(values map[string]any, convPairs map[string]streamConvertPair, isSt
 		if !ok {
 			return fmt.Errorf("checkpoint conv stream fail, node[%s] have not been registered", key)
 		}
+		if convPair.concatStream == nil {
+			return fmt.Errorf("checkpoint conv stream fail, node[%s] has no stream converter", key)
+		}
 		sr, ok := v.(streamReader)
 		if !ok {
 			return fmt.Errorf("checkpoint conv stream fail, value of [%s] isn't stream", key)
 		}
-		nValue, err := convPair.concatStream(sr)
+		var action streamErrorAction
+		nValue, err := convPair.concatStream(sr, func(streamErr error) bool {
+			if handleError == nil {
+				return false
+			}
+			action = handleError(key, streamErr)
+			return action.ignore
+		})
 		if err != nil {
 			return err
 		}
-		values[key] = nValue
+		if action.dropValue {
+			delete(values, key)
+		} else {
+			values[key] = nValue
+		}
 	}
 	return nil
 }
@@ -335,6 +537,9 @@ func restore(values map[string]any, convPairs map[string]streamConvertPair, isSt
 		convPair, ok := convPairs[key]
 		if !ok {
 			return fmt.Errorf("checkpoint restore stream fail, node[%s] have not been registered", key)
+		}
+		if convPair.restoreStream == nil {
+			return fmt.Errorf("checkpoint restore stream fail, node[%s] has no stream converter", key)
 		}
 		sr, err := convPair.restoreStream(v)
 		if err != nil {

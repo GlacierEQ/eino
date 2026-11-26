@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+	"time"
 
 	"github.com/cloudwego/eino/internal"
 	"github.com/cloudwego/eino/internal/safe"
@@ -29,7 +30,7 @@ type channel interface {
 	reportValues(map[string]any) error
 	reportDependencies([]string)
 	reportSkip([]string) bool
-	get(bool) (any, bool, error)
+	get(bool, string, *edgeHandlerManager) (any, bool, error)
 	convertValues(fn func(map[string]any) error) error
 	load(channel) error
 
@@ -146,13 +147,8 @@ func (c *channelManager) updateValues(_ context.Context, values map[string] /*to
 		}
 		nFromMap := make(map[string]any, len(fromMap))
 		for from, value := range fromMap {
-			var err error
-
 			if _, ok = dps[from]; ok {
-				nFromMap[from], err = c.edgeHandlerManager.handle(from, target, value, c.isStream)
-				if err != nil {
-					return fmt.Errorf("edge handler fail: %w", err)
-				}
+				nFromMap[from] = fromMap[from]
 			} else {
 				if sr, okk := value.(streamReader); okk {
 					sr.close()
@@ -193,7 +189,7 @@ func (c *channelManager) updateDependencies(_ context.Context, dependenciesMap m
 func (c *channelManager) getFromReadyChannels(_ context.Context) (map[string]any, error) {
 	result := make(map[string]any)
 	for target, ch := range c.channels {
-		v, ready, err := ch.get(c.isStream)
+		v, ready, err := ch.get(c.isStream, target, c.edgeHandlerManager)
 		if err != nil {
 			return nil, fmt.Errorf("get value from ready channel[%s] fail: %w", target, err)
 		}
@@ -231,13 +227,17 @@ func (c *channelManager) reportBranch(from string, skippedNodes []string) error 
 
 	for i := 0; i < len(nKeys); i++ {
 		key := nKeys[i]
+
+		if key == END {
+			continue
+		}
 		if _, ok := c.successors[key]; !ok {
 			return fmt.Errorf("unknown node: %s", key)
 		}
 		for _, successor := range c.successors[key] {
 			skipped := c.channels[successor].reportSkip([]string{key})
 			if skipped {
-				nKeys = append(nKeys, successor)
+				nKeys = appendIfNotExist(nKeys, successor)
 			}
 			// todo: detect if end node has been skipped?
 		}
@@ -245,15 +245,28 @@ func (c *channelManager) reportBranch(from string, skippedNodes []string) error 
 	return nil
 }
 
+func appendIfNotExist(s []string, elem string) []string {
+	for _, i := range s {
+		if i == elem {
+			return s
+		}
+	}
+	return append(s, elem)
+}
+
 type task struct {
-	ctx            context.Context
-	nodeKey        string
-	call           *chanCall
-	input          any
-	output         any
-	option         []any
-	err            error
-	skipPreHandler bool
+	ctx                     context.Context
+	nodeKey                 string
+	call                    *chanCall
+	input                   any
+	originalInput           any
+	output                  any
+	option                  []any
+	err                     error
+	skipPreHandler          bool
+	syntheticRerunInput     bool
+	subGraphCheckpointReady <-chan *subGraphInterruptError
+	finished                chan struct{}
 }
 
 type taskManager struct {
@@ -261,8 +274,15 @@ type taskManager struct {
 	opts       []Option
 	needAll    bool
 
-	num  uint32
-	done *internal.UnboundedChan[*task]
+	num          uint32
+	done         *internal.UnboundedChan[*task]
+	runningTasks map[string]*task
+
+	cancel   *graphCancelSignal
+	canceled bool
+	deadline *time.Time
+
+	persistRerunInput bool
 }
 
 func (t *taskManager) execute(currentTask *task) {
@@ -273,6 +293,7 @@ func (t *taskManager) execute(currentTask *task) {
 			currentTask.err = safe.NewPanicErr(panicInfo, debug.Stack())
 		}
 
+		close(currentTask.finished)
 		t.done.Send(currentTask)
 	}()
 
@@ -284,20 +305,45 @@ func (t *taskManager) submit(tasks []*task) error {
 	if len(tasks) == 0 {
 		return nil
 	}
+
 	// synchronously execute one task, if there are no other tasks in the task pool and meet one of the following conditions：
 	// 1. the new task is the only one
 	// 2. the task manager mode is set to needAll
-	for _, currentTask := range tasks {
-		if currentTask.call.preProcessor != nil && !currentTask.skipPreHandler {
-			nInput, err := t.runWrapper(currentTask.ctx, currentTask.call.preProcessor, currentTask.input, currentTask.option...)
-			if err != nil {
-				return fmt.Errorf("run node[%s] pre processor fail: %w", currentTask.nodeKey, err)
-			}
-			currentTask.input = nInput
+	for i := 0; i < len(tasks); i++ {
+		currentTask := tasks[i]
+		if currentTask.finished == nil {
+			currentTask.finished = make(chan struct{})
 		}
+
+		if t.persistRerunInput && !currentTask.syntheticRerunInput {
+			if sr, ok := currentTask.input.(streamReader); ok {
+				copies := sr.copy(2)
+				currentTask.originalInput, currentTask.input = copies[0], copies[1]
+			} else {
+				currentTask.originalInput = currentTask.input
+			}
+		}
+
+		err := runPreHandler(currentTask, t.runWrapper)
+		if err != nil {
+			// pre-handler error, regarded as a failure of the task itself
+			currentTask.err = err
+			tasks = append(tasks[:i], tasks[i+1:]...)
+			i--
+			t.num++
+			close(currentTask.finished)
+			t.done.Send(currentTask)
+		}
+
+		t.runningTasks[currentTask.nodeKey] = currentTask
 	}
+	if len(tasks) == 0 {
+		// all tasks' pre-handler failed
+		return nil
+	}
+
 	var syncTask *task
-	if t.num == 0 && (len(tasks) == 1 || t.needAll) {
+	if t.num == 0 && (len(tasks) == 1 || t.needAll) && t.cancel == nil /*if graph can be interrupted by user, shouldn't sync run task*/ {
 		syncTask = tasks[0]
 		tasks = tasks[1:]
 	}
@@ -312,47 +358,281 @@ func (t *taskManager) submit(tasks []*task) error {
 	return nil
 }
 
-func (t *taskManager) wait() []*task {
+func (t *taskManager) wait() (tasks []*task, canceled bool, canceledTasks []*task) {
 	if t.needAll {
-		return t.waitAll()
+		tasks, canceledTasks = t.waitAll()
+		return tasks, t.canceled, canceledTasks
 	}
 
-	ta, success := t.waitOne()
+	ta, success, canceled := t.waitOne()
+	if canceled {
+		// A framework-owned subgraph can always observe the same graph
+		// interrupt and produce its own stable checkpoint. Wait for that
+		// handoff before the parent snapshots its state.
+		tasks, canceledTasks = t.settleCanceledSubgraphs()
+		t.runningTasks = make(map[string]*task)
+		t.num = 0
+		return tasks, true, canceledTasks
+	}
+	if t.canceled {
+		// has canceled, but not timeout, wait all
+		tasks, canceledTasks = t.waitAll()
+		return append(tasks, ta), true, canceledTasks
+	}
 	if !success {
-		return []*task{}
+		return []*task{}, t.canceled, nil
 	}
 
-	return []*task{ta}
+	return []*task{ta}, t.canceled, nil
 }
 
-func (t *taskManager) waitOne() (*task, bool) {
+func (t *taskManager) waitOne() (ta *task, success bool, canceled bool) {
 	if t.num == 0 {
-		return nil, false
+		return nil, false, false
 	}
 
-	ta, _ := t.done.Receive()
+	if t.cancel == nil {
+		ta, _ = t.done.Receive()
+	} else {
+		ta, _, canceled = t.receive(t.done.Receive)
+	}
+
+	if canceled {
+		return nil, false, true
+	}
+
 	t.num--
+	delete(t.runningTasks, ta.nodeKey)
+	t.finishTask(ta)
+	return ta, true, false
+}
+
+func (t *taskManager) finishTask(ta *task) {
+	if ta.originalInput != nil && (ta.err == nil || !isInterruptError(ta.err)) {
+		if sr, ok := ta.originalInput.(streamReader); ok {
+			sr.close()
+		}
+		ta.originalInput = nil
+	}
 
 	if ta.err != nil {
-		return ta, true
+		// biz error, jump post processor
+		return
 	}
+	runPostHandler(ta, t.runWrapper)
+}
+
+func (t *taskManager) settleCanceledSubgraphs() (completedTasks, canceledTasks []*task) {
+	for key, runningTask := range t.runningTasks {
+		if runningTask.subGraphCheckpointReady == nil {
+			continue
+		}
+
+		var completedTask *task
+		select {
+		case subGraphCheckpoint := <-runningTask.subGraphCheckpointReady:
+			completedTask = &task{
+				ctx:                     runningTask.ctx,
+				nodeKey:                 runningTask.nodeKey,
+				call:                    runningTask.call,
+				input:                   runningTask.input,
+				originalInput:           runningTask.originalInput,
+				option:                  runningTask.option,
+				err:                     subGraphCheckpoint,
+				skipPreHandler:          runningTask.skipPreHandler,
+				syntheticRerunInput:     runningTask.syntheticRerunInput,
+				subGraphCheckpointReady: runningTask.subGraphCheckpointReady,
+				finished:                runningTask.finished,
+			}
+		case <-runningTask.finished:
+			completedTask = runningTask
+		}
+
+		t.num--
+		delete(t.runningTasks, key)
+		t.finishTask(completedTask)
+		completedTasks = append(completedTasks, completedTask)
+	}
+
+	for _, runningTask := range t.runningTasks {
+		canceledTasks = append(canceledTasks, runningTask)
+	}
+	return completedTasks, canceledTasks
+}
+
+func (t *taskManager) waitAll() (successTasks []*task, canceledTasks []*task) {
+	result := make([]*task, 0, t.num)
+	for {
+		ta, success, canceled := t.waitOne()
+		if canceled {
+			settledTasks, remainingTasks := t.settleCanceledSubgraphs()
+			result = append(result, settledTasks...)
+			t.runningTasks = make(map[string]*task)
+			t.num = 0
+			return result, remainingTasks
+		}
+		if !success {
+			return result, nil
+		}
+		result = append(result, ta)
+	}
+}
+
+func (t *taskManager) receive(recv func() (*task, bool)) (ta *task, closed bool, canceled bool) {
+	if t.deadline != nil {
+		// have canceled, receive in a certain time
+		return receiveWithDeadline(recv, *t.deadline)
+	}
+	if t.canceled {
+		// canceled without timeout
+		ta, closed = recv()
+		return ta, closed, false
+	}
+	if t.cancel != nil {
+		// have not canceled, receive while listening
+		ta, closed, canceled, t.canceled, t.deadline = receiveWithListening(recv, t.cancel)
+		return ta, closed, canceled
+	}
+	// won't cancel
+	ta, closed = recv()
+	return ta, closed, false
+}
+
+func receiveWithDeadline(recv func() (*task, bool), deadline time.Time) (ta *task, closed bool, canceled bool) {
+	now := time.Now()
+	if deadline.Before(now) {
+		return nil, false, true
+	}
+
+	timeout := deadline.Sub(now)
+
+	resultCh := make(chan struct{}, 1)
+
+	go func() {
+		ta, closed = recv()
+		resultCh <- struct{}{}
+	}()
+
+	timeoutCh := time.After(timeout)
+
+	select {
+	case <-resultCh:
+		return ta, closed, false
+	case <-timeoutCh:
+		return nil, false, true
+	}
+}
+
+func receiveWithListening(
+	recv func() (*task, bool),
+	cancel *graphCancelSignal,
+) (*task, bool, bool, bool, *time.Time) {
+	type pair struct {
+		ta     *task
+		closed bool
+	}
+	resultCh := make(chan pair, 1)
+	var timeoutCh <-chan time.Time
+
+	var deadline *time.Time
+	canceled := false
+	go func() {
+		ta, closed := recv()
+		resultCh <- pair{ta, closed}
+	}()
+
+	select {
+	case p := <-resultCh:
+		// A task can complete at essentially the same instant an immediate
+		// cancel is issued (e.g. a stream-cancel monitor reacting to the same
+		// signal that produced this task's error). Re-check cancel
+		// non-blockingly so a cancel signal that is already pending gets
+		// priority over the task result instead of being silently dropped.
+		// This narrows, but cannot fully eliminate, the window where an
+		// unrelated task finishes a few nanoseconds before a concurrent
+		// cancel call — that residual race is inherent to unsynchronized
+		// concurrent channel signals.
+		select {
+		case <-cancel.done:
+			timeout, requestedDeadline := cancel.request()
+			if timeout == nil {
+				// Unlimited grace period: the task's real result is authoritative.
+				return p.ta, p.closed, false, true, nil
+			}
+			if *timeout <= 0 {
+				now := time.Now()
+				return nil, false, true, true, &now
+			}
+			return p.ta, p.closed, false, true, requestedDeadline
+		default:
+			return p.ta, p.closed, false, false, nil
+		}
+	case <-cancel.done:
+		timeout, requestedDeadline := cancel.request()
+		canceled = true
+		if timeout == nil {
+			break
+		}
+		if *timeout <= 0 {
+			// Zero/negative timeout means "interrupt now, no grace period"
+			// (CancelImmediate or a timed-out safe-point escalation). Do NOT
+			// race resultCh against a time.After(0) timer here: the timer
+			// goes through the runtime's timer heap and is not instantaneous,
+			// while the task's own completion may itself be a side effect of
+			// this same cancellation (e.g. a stream-cancel monitor injecting
+			// an error into the task's input stream). Letting that race would
+			// non-deterministically treat the cancellation as a normal task
+			// completion and skip the interrupt/checkpoint path entirely.
+			now := time.Now()
+			return nil, false, true, true, &now
+		}
+		deadline = requestedDeadline
+		remaining := time.Until(*deadline)
+		if remaining <= 0 {
+			return nil, false, true, true, deadline
+		}
+		timeoutCh = time.After(remaining)
+	}
+
+	if timeoutCh != nil {
+		select {
+		case p := <-resultCh:
+			return p.ta, p.closed, false, canceled, deadline
+		case <-timeoutCh:
+			return nil, false, true, canceled, deadline
+		}
+	}
+	p := <-resultCh
+	return p.ta, p.closed, false, canceled, nil
+}
+
+func runPreHandler(ta *task, runWrapper runnableCallWrapper) (err error) {
+	defer func() {
+		if e := recover(); e != nil {
+			err = safe.NewPanicErr(fmt.Errorf("panic in pre handler: %v", e), debug.Stack())
+		}
+	}()
+	if ta.call.preProcessor != nil && !ta.skipPreHandler {
+		nInput, err := runWrapper(ta.ctx, ta.call.preProcessor, ta.input, ta.option...)
+		if err != nil {
+			return fmt.Errorf("run node[%s] pre processor fail: %w", ta.nodeKey, err)
+		}
+		ta.input = nInput
+	}
+	return nil
+}
+
+func runPostHandler(ta *task, runWrapper runnableCallWrapper) {
+	defer func() {
+		if e := recover(); e != nil {
+			ta.err = safe.NewPanicErr(fmt.Errorf("panic in post handler: %v", e), debug.Stack())
+		}
+	}()
 	if ta.call.postProcessor != nil {
-		nOutput, err := t.runWrapper(ta.ctx, ta.call.postProcessor, ta.output, ta.option...)
+		nOutput, err := runWrapper(ta.ctx, ta.call.postProcessor, ta.output, ta.option...)
 		if err != nil {
 			ta.err = fmt.Errorf("run node[%s] post processor fail: %w", ta.nodeKey, err)
 		}
 		ta.output = nOutput
-	}
-	return ta, true
-}
-
-func (t *taskManager) waitAll() []*task {
-	result := make([]*task, 0, t.num)
-	for {
-		ta, success := t.waitOne()
-		if !success {
-			return result
-		}
-		result = append(result, ta)
 	}
 }

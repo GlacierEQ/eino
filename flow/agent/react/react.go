@@ -19,7 +19,6 @@ package react
 import (
 	"context"
 	"io"
-	"sync"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/compose"
@@ -27,9 +26,102 @@ import (
 	"github.com/cloudwego/eino/schema"
 )
 
+type toolResultSender func(toolName, callID, result string)
+
+type enhancedToolResultSender func(toolName, callID string, result *schema.ToolResult)
+type streamToolResultSender func(toolName, callID string, resultStream *schema.StreamReader[string])
+type enhancedStreamToolResultSender func(toolName, callID string, resultStream *schema.StreamReader[*schema.ToolResult])
+type toolResultSenders struct {
+	sender       toolResultSender
+	streamSender streamToolResultSender
+
+	enhancedResultSender           enhancedToolResultSender
+	enhancedStreamToolResultSender enhancedStreamToolResultSender
+}
+
+type toolResultSenderCtxKey struct{}
+
+func setToolResultSendersToCtx(ctx context.Context, senders *toolResultSenders) context.Context {
+	return context.WithValue(ctx, toolResultSenderCtxKey{}, senders)
+}
+
+func getToolResultSendersFromCtx(ctx context.Context) *toolResultSenders {
+	v := ctx.Value(toolResultSenderCtxKey{})
+	if v == nil {
+		return nil
+	}
+	return v.(*toolResultSenders)
+}
+
 type state struct {
 	Messages                 []*schema.Message
 	ReturnDirectlyToolCallID string
+}
+
+func init() {
+	schema.RegisterName[*state]("_eino_react_state")
+}
+
+func newToolResultCollectorMiddleware() compose.ToolMiddleware {
+	return compose.ToolMiddleware{
+		Invokable: func(next compose.InvokableToolEndpoint) compose.InvokableToolEndpoint {
+			return func(ctx context.Context, input *compose.ToolInput) (*compose.ToolOutput, error) {
+				senders := getToolResultSendersFromCtx(ctx)
+				output, err := next(ctx, input)
+				if err != nil {
+					return nil, err
+				}
+				if senders != nil && senders.sender != nil {
+					senders.sender(input.Name, input.CallID, output.Result)
+				}
+				return output, nil
+			}
+		},
+		Streamable: func(next compose.StreamableToolEndpoint) compose.StreamableToolEndpoint {
+			return func(ctx context.Context, input *compose.ToolInput) (*compose.StreamToolOutput, error) {
+				senders := getToolResultSendersFromCtx(ctx)
+				output, err := next(ctx, input)
+				if err != nil {
+					return nil, err
+				}
+				if senders != nil && senders.streamSender != nil {
+					streams := output.Result.Copy(2)
+					senders.streamSender(input.Name, input.CallID, streams[0])
+					output.Result = streams[1]
+				}
+				return output, nil
+			}
+		},
+		EnhancedInvokable: func(next compose.EnhancedInvokableToolEndpoint) compose.EnhancedInvokableToolEndpoint {
+			return func(ctx context.Context, input *compose.ToolInput) (*compose.EnhancedInvokableToolOutput, error) {
+				senders := getToolResultSendersFromCtx(ctx)
+				output, err := next(ctx, input)
+				if err != nil {
+					return nil, err
+				}
+				if senders != nil && senders.enhancedResultSender != nil {
+					senders.enhancedResultSender(input.Name, input.CallID, output.Result)
+				}
+				return output, nil
+
+			}
+		},
+		EnhancedStreamable: func(next compose.EnhancedStreamableToolEndpoint) compose.EnhancedStreamableToolEndpoint {
+			return func(ctx context.Context, input *compose.ToolInput) (*compose.EnhancedStreamableToolOutput, error) {
+				senders := getToolResultSendersFromCtx(ctx)
+				output, err := next(ctx, input)
+				if err != nil {
+					return nil, err
+				}
+				if senders != nil && senders.enhancedStreamToolResultSender != nil {
+					streams := output.Result.Copy(2)
+					senders.enhancedStreamToolResultSender(input.Name, input.CallID, streams[0])
+					output.Result = streams[1]
+				}
+				return output, nil
+			}
+		},
+	}
 }
 
 const (
@@ -56,6 +148,13 @@ type AgentConfig struct {
 	// modify the input messages before the model is called, it's useful when you want to add some system prompt or other messages.
 	MessageModifier MessageModifier
 
+	// MessageRewriter modifies message in the state, before the ChatModel is called.
+	// It takes the messages stored accumulated in state, modify them, and put the modified version back into state.
+	// Useful for compressing message history to fit the model context window,
+	// or if you want to make changes to messages that take effect across multiple model calls.
+	// NOTE: if both MessageModifier and MessageRewriter are set, MessageRewriter will be called before MessageModifier.
+	MessageRewriter MessageModifier
+
 	// MaxStep.
 	// default 12 of steps in pregel (node num + 10).
 	MaxStep int `json:"max_step"`
@@ -64,7 +163,7 @@ type AgentConfig struct {
 	// When multiple tools are called and more than one tool is in the return directly list, only the first one will be returned.
 	ToolReturnDirectly map[string]struct{}
 
-	// StreamOutputHandler is a function to determine whether the model's streaming output contains tool calls.
+	// StreamToolCallChecker is a function to determine whether the model's streaming output contains tool calls.
 	// Different models have different ways of outputting tool calls in streaming mode:
 	// - Some models (like OpenAI) output tool calls directly
 	// - Others (like Claude) output text first, then tool calls
@@ -79,18 +178,18 @@ type AgentConfig struct {
 	// Note: If your ChatModel doesn't output tool calls first, you can try adding prompts to constrain the model from generating extra text during the tool call.
 	StreamToolCallChecker func(ctx context.Context, modelOutput *schema.StreamReader[*schema.Message]) (bool, error)
 
-	//the node name of the graph. If empty, will be filled with default value "ReActAgent".
+	// GraphName is the graph name of the ReAct Agent.
+	// Optional. Default `ReActAgent`.
 	GraphName string
-	// the node name of the model node in the graph. If empty, will be filled with default value "ChatModel".
+	// ModelNodeName is the node name of the model node in the ReAct Agent graph.
+	// Optional. Default `ChatModel`.
 	ModelNodeName string
-	// the node name of the tools node in the graph. If empty, will be filled with default value "Tools".
+	// ToolsNodeName is the node name of the tools node in the ReAct Agent graph.
+	// Optional. Default `Tools`.
 	ToolsNodeName string
 }
 
-// Deprecated: This approach of adding persona involves unnecessary slice copying overhead.
-// Instead, directly include the persona message in the input messages when calling Generate or Stream.
-//
-// NewPersonaModifier add the system prompt as persona before the model is called.
+// NewPersonaModifier returns a MessageModifier that adds a persona message to the input.
 // example:
 //
 //	persona := "You are an expert in golang."
@@ -103,6 +202,9 @@ type AgentConfig struct {
 //	msg, err := agent.Generate(ctx, []*schema.Message{{Role: schema.User, Content: "how to build agent with eino"}})
 //	if err != nil {return}
 //	println(msg.Content)
+//
+// Deprecated: Prefer directly including the persona message in the
+// input when calling Generate or Stream to avoid extra copying.
 func NewPersonaModifier(persona string) MessageModifier {
 	return func(ctx context.Context, input []*schema.Message) []*schema.Message {
 		res := make([]*schema.Message, 0, len(input)+1)
@@ -137,6 +239,7 @@ func firstChunkStreamToolCallChecker(_ context.Context, sr *schema.StreamReader[
 	}
 }
 
+// Default graph and node names for the ReAct agent.
 const (
 	GraphName     = "ReActAgent"
 	ModelNodeName = "ChatModel"
@@ -173,8 +276,6 @@ type Agent struct {
 	graphAddNodeOpts []compose.GraphAddNodeOpt
 }
 
-var registerStateOnce sync.Once
-
 // NewAgent creates a ReAct agent that feeds tool response into next round of Chat Model generation.
 //
 // IMPORTANT!! For models that don't output tool calls in the first streaming chunk (e.g. Claude)
@@ -188,13 +289,6 @@ func NewAgent(ctx context.Context, config *AgentConfig) (_ *Agent, err error) {
 		toolCallChecker = config.StreamToolCallChecker
 		messageModifier = config.MessageModifier
 	)
-
-	registerStateOnce.Do(func() {
-		err = compose.RegisterSerializableType[state]("_eino_react_state")
-	})
-	if err != nil {
-		return
-	}
 
 	graphName := GraphName
 	if config.GraphName != "" {
@@ -223,6 +317,11 @@ func NewAgent(ctx context.Context, config *AgentConfig) (_ *Agent, err error) {
 		return nil, err
 	}
 
+	config.ToolsConfig.ToolCallMiddlewares = append(
+		[]compose.ToolMiddleware{newToolResultCollectorMiddleware()},
+		config.ToolsConfig.ToolCallMiddlewares...,
+	)
+
 	if toolsNode, err = compose.NewToolNode(ctx, &config.ToolsConfig); err != nil {
 		return nil, err
 	}
@@ -233,6 +332,10 @@ func NewAgent(ctx context.Context, config *AgentConfig) (_ *Agent, err error) {
 
 	modelPreHandle := func(ctx context.Context, input []*schema.Message, state *state) ([]*schema.Message, error) {
 		state.Messages = append(state.Messages, input...)
+
+		if config.MessageRewriter != nil {
+			state.Messages = config.MessageRewriter(ctx, state.Messages)
+		}
 
 		if messageModifier == nil {
 			return state.Messages, nil

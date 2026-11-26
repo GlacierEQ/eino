@@ -1965,3 +1965,107 @@ func normalizeLoops(loops [][]string) []string {
 	sort.Strings(result)
 	return result
 }
+
+func TestPrintTasks(t *testing.T) {
+	var ts []*task
+	assert.Equal(t, "[]", printTask(ts))
+	ts = []*task{{nodeKey: "1"}}
+	assert.Equal(t, "[1]", printTask(ts))
+	ts = []*task{{nodeKey: "1"}, {nodeKey: "2"}, {nodeKey: "3"}}
+	assert.Equal(t, "[1, 2, 3]", printTask(ts))
+}
+
+func TestSkipBranch(t *testing.T) {
+	g := NewGraph[string, string]()
+	_ = g.AddLambdaNode("1", InvokableLambda(func(ctx context.Context, input string) (output string, err error) {
+		return input, nil
+	}))
+	_ = g.AddLambdaNode("2", InvokableLambda(func(ctx context.Context, input string) (output string, err error) {
+		return input, nil
+	}))
+	_ = g.AddEdge(START, "1")
+	_ = g.AddBranch("1", NewGraphMultiBranch(func(ctx context.Context, in string) (endNode map[string]bool, err error) {
+		return map[string]bool{}, nil
+	}, map[string]bool{"2": true}))
+	_ = g.AddEdge("2", END)
+
+	ctx := context.Background()
+	r, err := g.Compile(ctx, WithNodeTriggerMode(AllPredecessor))
+	assert.NoError(t, err)
+	_, err = r.Invoke(ctx, "input")
+	assert.ErrorContains(t, err, "[GraphRunError] no tasks to execute, last completed nodes: [1]")
+
+	g = NewGraph[string, string]()
+	_ = g.AddLambdaNode("1", InvokableLambda(func(ctx context.Context, input string) (output string, err error) {
+		return input, nil
+	}))
+	_ = g.AddLambdaNode("2", InvokableLambda(func(ctx context.Context, input string) (output string, err error) {
+		return input, nil
+	}))
+	_ = g.AddEdge(START, "1")
+	_ = g.AddBranch("1", NewGraphMultiBranch(func(ctx context.Context, in string) (endNode map[string]bool, err error) {
+		return map[string]bool{}, nil
+	}, map[string]bool{"2": true}))
+	_ = g.AddEdge("2", END)
+	_ = g.AddEdge(START, "2")
+	r, err = g.Compile(ctx, WithNodeTriggerMode(AllPredecessor))
+	assert.NoError(t, err)
+	result, err := r.Invoke(ctx, "input")
+	assert.NoError(t, err)
+	assert.Equal(t, "input", result)
+}
+
+func TestGetStateInGraphCallback(t *testing.T) {
+	g := NewGraph[string, string](WithGenLocalState(func(ctx context.Context) (s *state) {
+		return &state{}
+	}))
+	assert.NoError(t, g.AddLambdaNode("1", InvokableLambda(func(ctx context.Context, input string) (output string, err error) {
+		return input, nil
+	})))
+	assert.NoError(t, g.AddEdge(START, "1"))
+	assert.NoError(t, g.AddEdge("1", END))
+
+	ctx := context.Background()
+	r, err := g.Compile(ctx)
+	assert.NoError(t, err)
+
+	_, err = r.Invoke(ctx, "input", WithCallbacks(&testGraphStateCallbackHandler{t: t}))
+	assert.NoError(t, err)
+}
+
+type state struct {
+	A string
+}
+
+type testGraphStateCallbackHandler struct {
+	t *testing.T
+}
+
+func (t *testGraphStateCallbackHandler) OnStart(ctx context.Context, info *callbacks.RunInfo, input callbacks.CallbackInput) context.Context {
+	assert.NoError(t.t, ProcessState[*state](ctx, func(ctx context.Context, s *state) error {
+		s.A = "test"
+		return nil
+	}))
+	return ctx
+}
+
+func (t *testGraphStateCallbackHandler) OnEnd(ctx context.Context, info *callbacks.RunInfo, output callbacks.CallbackOutput) context.Context {
+	return ctx
+}
+
+func (t *testGraphStateCallbackHandler) OnError(ctx context.Context, info *callbacks.RunInfo, err error) context.Context {
+	return ctx
+}
+
+func (t *testGraphStateCallbackHandler) OnStartWithStreamInput(ctx context.Context, info *callbacks.RunInfo, input *schema.StreamReader[callbacks.CallbackInput]) context.Context {
+	return ctx
+}
+
+func (t *testGraphStateCallbackHandler) OnEndWithStreamOutput(ctx context.Context, info *callbacks.RunInfo, output *schema.StreamReader[callbacks.CallbackOutput]) context.Context {
+	return ctx
+}
+
+func TestUniqueSlice(t *testing.T) {
+	assert.Equal(t, []string{"a", "b", "c"}, uniqueSlice([]string{"a", "b", "a", "c", "b"}))
+	assert.Equal(t, []string{}, uniqueSlice([]string{}))
+}
